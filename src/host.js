@@ -30,6 +30,19 @@ function rpc(type, payload = {}) {
 }
 
 /**
+ * Resolve either a full ImageDTO.url (e.g. "/api/v1/images/...") or a raw imageId.
+ */
+function resolveImageUrl(val) {
+  if (!val) return '';
+  const s = String(val).trim();
+  if (!s) return '';
+  if (s.startsWith('/') || s.startsWith('http://') || s.startsWith('https://')) {
+    return s.replace(/'/g, '%27');
+  }
+  return `/api/v1/images/${encodeURIComponent(s).replace(/'/g, '%27')}`;
+}
+
+/**
  * Bind Lumiverse's SpindleFrontendContext before mounting SLAYwrapped.
  */
 export async function bindLumiverseContext(ctx) {
@@ -44,7 +57,6 @@ export async function bindLumiverseContext(ctx) {
     else entry.reject(new Error(msg.error || 'Backend request failed'));
   });
 
-  // Load persisted user settings & character list for the Helper Bot picker
   try {
     const init = await rpc('swr_init');
     if (init?.settings && typeof init.settings === 'object') {
@@ -101,9 +113,9 @@ export const HOST = {
     del: (k) => rpc('swr_cache_del', { key: k }).catch(() => {}),
   },
 
-  // FULL-RESOLUTION Lumiverse image URLs (fixes blurry portraits on Character of the Year)
-  face: (imageId) => (imageId ? `/api/v1/images/${encodeURIComponent(imageId)}` : ''),
-  personaFace: (imageId) => (imageId ? `/api/v1/images/${encodeURIComponent(imageId)}` : ''),
+  // Exact full-resolution Lumiverse image URLs
+  face: resolveImageUrl,
+  personaFace: resolveImageUrl,
 
   // List & fetch chats through the operator-scoped backend
   source: async (year, onList) => {
@@ -119,7 +131,7 @@ export const HOST = {
       card: f.card,
       old: f.old ? { last: new Date(f.old.lastMs), items: f.old.items } : null,
       get: async () => ({
-        json: () => rpc('swr_get_chat', { chatId: f.id, card: f.card, updatedMs: f.updatedMs }),
+        json: () => rpc('swr_get_chat', { chatId: f.id, card: f.card, updatedMs: f.updatedMs, year }),
       }),
     }));
   },
