@@ -1,0 +1,480 @@
+/**
+ * SLAYwrapped — Lumiverse Spindle Backend
+ *
+ * Bridges Lumiverse's backend Spindle APIs to the SLAYwrapped frontend.
+ * All user-owned API calls explicitly forward `userId` and reply using
+ * `frontendSessionId` so the extension works identically on both
+ * user-scoped and operator-scoped Lumiverse installations.
+ */
+
+declare const spindle: any;
+
+interface ConnectionInfo {
+  id: string;
+  name?: string;
+  provider?: string;
+  model?: string;
+}
+
+interface CharacterInfo {
+  id: string;
+  name: string;
+  image_id: string | null;
+}
+
+interface PersonaInfo {
+  id: string;
+  name: string;
+  image_id: string | null;
+}
+
+// Track active Joker generation controllers per user+session so Cancel works cleanly.
+const activeGenerations = new Map<string, AbortController>();
+
+/**
+ * Normalize unix seconds, unix milliseconds, or ISO strings into epoch milliseconds.
+ */
+function toMs(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return value < 1e12 ? value * 1000 : value;
+  }
+  if (typeof value === 'string') {
+    const s = value.trim();
+    if (!s) return null;
+    if (/^\d+$/.test(s)) {
+      const n = Number(s);
+      return n < 1e12 ? n * 1000 : n;
+    }
+    const parsed = Date.parse(s);
+    return Number.isNaN(parsed) ? null : parsed;
+  }
+  return null;
+}
+
+/**
+ * Paginate through any Lumiverse list({ limit, offset, userId? }) endpoint.
+ */
+async function listAll<T>(
+  fn: (opts: Record<string, unknown>) => Promise<{ data?: T[]; total?: number }>,
+  baseOpts: Record<string, unknown>,
+): Promise<T[]> {
+  const out: T[] = [];
+  const limit = 200;
+  let offset = 0;
+
+  while (true) {
+    const res = await fn({ ...baseOpts, limit, offset });
+    const batch = Array.isArray(res?.data) ? res.data : [];
+    out.push(...batch);
+    const total = typeof res?.total === 'number' ? res.total : out.length;
+    if (batch.length < limit || out.length >= total) break;
+    offset += limit;
+  }
+  return out;
+}
+
+/**
+ * Extract Lumiverse's model display label from an assistant message.
+ * Checks per-swipe fields, message.extra, message.metadata, and Connection Profiles
+ * so native Lumiverse messages show `provider / model` (e.g. `custom / glm-5-3`)
+ * or the connection profile name (e.g. `Z.ai GLM-5.2`).
+ */
+function resolveModelLabel(
+  msg: Record<string, any>,
+  connMap: Map<string, ConnectionInfo>,
+): string | null {
+  const extra = (msg.extra && typeof msg.extra === 'object') ? msg.extra : {};
+  const meta = (msg.metadata && typeof msg.metadata === 'object') ? msg.metadata : {};
+  const swipeId = typeof msg.swipe_id === 'number' && msg.swipe_id >= 0 ? msg.swipe_id : 0;
+
+  const swipeInfoRaw = Array.isArray(extra.swipe_info) ? extra.swipe_info[swipeId] : null;
+  const swipeInfo = (swipeInfoRaw && typeof swipeInfoRaw === 'object')
+    ? (swipeInfoRaw.extra && typeof swipeInfoRaw.extra === 'object' ? swipeInfoRaw.extra : swipeInfoRaw)
+    : {};
+  const genSwipe = Array.isArray(extra.generationBySwipe) && extra.generationBySwipe[swipeId]
+    ? extra.generationBySwipe[swipeId]
+    : {};
+
+  const modelRaw: string = String(
+    extra.modelBySwipe?.[swipeId] ??
+    genSwipe.model ??
+    swipeInfo.model ??
+    extra.model ??
+    meta.model ??
+    msg.model ??
+    '',
+  ).trim();
+
+  const providerRaw: string = String(
+    extra.providerBySwipe?.[swipeId] ??
+    genSwipe.provider ??
+    swipeInfo.provider ??
+    extra.provider ??
+    meta.provider ??
+    msg.provider ??
+    '',
+  ).trim();
+
+  const connId: string = String(
+    extra.connectionIdBySwipe?.[swipeId] ??
+    genSwipe.connection_id ??
+    genSwipe.connectionId ??
+    swipeInfo.connection_id ??
+    extra.connection_id ??
+    extra.connectionId ??
+    meta.connection_id ??
+    '',
+  ).trim();
+
+  const connNameRaw: string = String(
+    extra.connectionNameBySwipe?.[swipeId] ??
+    genSwipe.connection_name ??
+    genSwipe.connectionName ??
+    swipeInfo.connection_name ??
+    extra.connection_name ??
+    extra.connectionName ??
+    extra.profile_name ??
+    '',
+  ).trim();
+
+  const conn = connId ? connMap.get(connId) : undefined;
+  const provider = providerRaw || String(conn?.provider || '').trim();
+  const model = modelRaw || String(conn?.model || '').trim();
+  const profileName = connNameRaw || String(conn?.name || '').trim();
+
+  if (provider && model) {
+    // Avoid duplicate prefix like "openrouter / openrouter/..."
+    const prefixRe = new RegExp(`^${provider.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*/\\s*`, 'i');
+    const cleanModel = model.replace(prefixRe, '');
+    return `${provider} / ${cleanModel}`;
+  }
+  if (profileName) return profileName;
+  if (model) return model;
+  return null;
+}
+
+/**
+ * Fetch the user's connection profiles safely (returns empty map if unavailable).
+ */
+async function loadConnections(userId?: string): Promise<Map<string, ConnectionInfo>> {
+  const map = new Map<string, ConnectionInfo>();
+  try {
+    const list = await spindle.connections.list(userId);
+    if (Array.isArray(list)) {
+      for (const c of list) {
+        if (c?.id) map.set(String(c.id), c);
+      }
+    }
+  } catch (err) {
+    spindle.log?.warn?.('[SLAYwrapped] Could not list connections:', err);
+  }
+  return map;
+}
+
+/**
+ * Convert a Lumiverse ChatMessage into the SillyTavern-compatible shape expected by count.js.
+ */
+function mapMessage(
+  msg: Record<string, any>,
+  charName: string,
+  charMap: Map<string, CharacterInfo>,
+  personaById: Map<string, PersonaInfo>,
+  personaByName: Map<string, PersonaInfo>,
+  connMap: Map<string, ConnectionInfo>,
+  fallbackMs: number | null,
+) {
+  const role = String(msg.role || '').toLowerCase();
+  if (role === 'system') return null;
+
+  const isUser = role === 'user';
+  const extra = (msg.extra && typeof msg.extra === 'object') ? msg.extra : {};
+  const swipeId = typeof msg.swipe_id === 'number' && msg.swipe_id >= 0 ? msg.swipe_id : 0;
+  const swipes = Array.isArray(msg.swipes) ? msg.swipes : null;
+  const mes = typeof msg.content === 'string'
+    ? msg.content
+    : (swipes && typeof swipes[swipeId] === 'string' ? swipes[swipeId] : '');
+
+  const sendDate =
+    toMs(Array.isArray(msg.swipe_dates) ? msg.swipe_dates[swipeId] : null) ??
+    toMs(msg.created_at) ??
+    toMs(msg.timestamp) ??
+    toMs(extra.send_date) ??
+    fallbackMs;
+
+  if (!sendDate || !mes.trim()) return null;
+
+  // Resolve persona identity + full-resolution image_id for user messages
+  let name = typeof msg.name === 'string' ? msg.name.trim() : '';
+  let forceAvatar = '';
+  let originalAvatar = '';
+
+  if (isUser) {
+    const pId = extra.persona_id ?? extra.personaId ?? msg.persona_id;
+    const persona =
+      (pId && personaById.get(String(pId))) ||
+      (name && personaByName.get(name.toLowerCase())) ||
+      null;
+    if (!name && persona?.name) name = persona.name;
+    if (persona?.image_id) {
+      // Encoded using the "User Avatars/" convention that count.js's personaFile() expects
+      forceAvatar = `User Avatars/${persona.image_id}`;
+    }
+  } else {
+    const msgCharId = extra.character_id ?? extra.characterId ?? msg.character_id;
+    const msgChar = msgCharId ? charMap.get(String(msgCharId)) : null;
+    if (msgChar) {
+      if (!name) name = msgChar.name;
+      if (msgChar.image_id) originalAvatar = msgChar.image_id;
+    } else if (!name) {
+      name = charName;
+    }
+  }
+
+  const model = isUser ? null : resolveModelLabel(msg, connMap);
+  const reasoning = typeof extra.reasoning === 'string'
+    ? extra.reasoning
+    : (typeof extra.thinking === 'string' ? extra.thinking : undefined);
+
+  return {
+    mes,
+    is_user: isUser,
+    send_date: sendDate,
+    name: name || (isUser ? 'User' : charName),
+    force_avatar: forceAvatar || undefined,
+    original_avatar: originalAvatar || undefined,
+    // Keep swipes array length intact for swipe counting without transferring huge duplicate strings
+    swipes: swipes ? swipes.map((s: unknown, i: number) => (i === swipeId ? mes : '')) : [mes],
+    extra: {
+      ...(extra.type ? { type: extra.type } : {}),
+      ...(reasoning ? { reasoning } : {}),
+      ...(model ? { model } : {}),
+    },
+  };
+}
+
+/**
+ * Helper to reply strictly to the requesting user + browser tab/session.
+ */
+function replyTo(
+  payload: Record<string, unknown>,
+  userId?: string,
+  frontendSessionId?: string,
+) {
+  const opts = frontendSessionId ? { frontendSessionId } : undefined;
+  spindle.sendToFrontend(payload, userId, opts);
+}
+
+// Per-user cached lookup maps during a counting session so get_chat stays fast.
+interface CountSessionCache {
+  charMap: Map<string, CharacterInfo>;
+  personaById: Map<string, PersonaInfo>;
+  personaByName: Map<string, PersonaInfo>;
+  connMap: Map<string, ConnectionInfo>;
+  expiresAt: number;
+}
+const sessionCaches = new Map<string, CountSessionCache>();
+
+async function getSessionCache(userId?: string): Promise<CountSessionCache> {
+  const key = userId || '__default__';
+  const existing = sessionCaches.get(key);
+  if (existing && existing.expiresAt > Date.now()) return existing;
+
+  const uOpt = userId ? { userId } : {};
+  const [chars, personas, connMap] = await Promise.all([
+    listAll<CharacterInfo>((o) => spindle.characters.list(o), uOpt),
+    listAll<PersonaInfo>((o) => spindle.personas.list(o), uOpt).catch(() => []),
+    loadConnections(userId),
+  ]);
+
+  const charMap = new Map<string, CharacterInfo>();
+  for (const c of chars) charMap.set(String(c.id), c);
+
+  const personaById = new Map<string, PersonaInfo>();
+  const personaByName = new Map<string, PersonaInfo>();
+  for (const p of personas) {
+    personaById.set(String(p.id), p);
+    if (p.name) personaByName.set(p.name.trim().toLowerCase(), p);
+  }
+
+  const cache: CountSessionCache = {
+    charMap,
+    personaById,
+    personaByName,
+    connMap,
+    expiresAt: Date.now() + 5 * 60 * 1000,
+  };
+  sessionCaches.set(key, cache);
+  return cache;
+}
+
+// Register frontend message handler
+spindle.onFrontendMessage(async (payload: any, userId?: string, frontendSessionId?: string) => {
+  if (!payload || typeof payload !== 'object' || !payload.type) return;
+  const reqId = payload.reqId;
+  const uOpt = userId ? { userId } : {};
+  const genKey = `${userId || 'local'}:${frontendSessionId || 'tab'}`;
+
+  const ok = (data: unknown) => replyTo({ type: 'swr_res', reqId, ok: true, data }, userId, frontendSessionId);
+  const fail = (err: unknown) => {
+    const message = err instanceof Error ? err.message : String(err);
+    spindle.log?.error?.(`[SLAYwrapped] ${payload.type} failed:`, err);
+    replyTo({ type: 'swr_res', reqId, ok: false, error: message }, userId, frontendSessionId);
+  };
+
+  try {
+    switch (payload.type) {
+      case 'swr_init': {
+        const [chars, settings] = await Promise.all([
+          listAll<CharacterInfo>((o) => spindle.characters.list(o), uOpt),
+          spindle.userStorage.getJson('settings.json', { fallback: {}, ...uOpt }).catch(() => ({})),
+        ]);
+        const cards = chars.map((c) => ({
+          key: String(c.id),
+          name: c.name || String(c.id),
+          imageId: c.image_id || null,
+        }));
+        ok({ cards, settings: settings || {} });
+        break;
+      }
+
+      case 'swr_save_settings': {
+        await spindle.userStorage.setJson('settings.json', payload.settings || {}, { ...uOpt });
+        ok(true);
+        break;
+      }
+
+      case 'swr_cache_get': {
+        const key = String(payload.key || '').replace(/[^\w.-]/g, '_');
+        const data = await spindle.userStorage.getJson(`cache/${key}.json`, { fallback: null, ...uOpt }).catch(() => null);
+        ok(data);
+        break;
+      }
+
+      case 'swr_cache_set': {
+        const key = String(payload.key || '').replace(/[^\w.-]/g, '_');
+        await spindle.userStorage.setJson(`cache/${key}.json`, payload.value ?? null, { ...uOpt });
+        ok(true);
+        break;
+      }
+
+      case 'swr_cache_del': {
+        const key = String(payload.key || '').replace(/[^\w.-]/g, '_');
+        await spindle.userStorage.delete(`cache/${key}.json`, userId).catch(() => {});
+        ok(true);
+        break;
+      }
+
+      case 'swr_list_chats': {
+        const year = Number(payload.year) || new Date().getFullYear();
+        // Refresh cache at the start of every count
+        sessionCaches.delete(userId || '__default__');
+        const cache = await getSessionCache(userId);
+        const chats = await listAll<any>((o) => spindle.chats.list(o), uOpt);
+
+        const entries = chats.map((chat) => {
+          const charId = String(chat.character_id || '');
+          const ch = cache.charMap.get(charId);
+          const updatedMs = toMs(chat.updated_at) ?? toMs(chat.created_at);
+          const isOld = updatedMs !== null && new Date(updatedMs).getFullYear() < year;
+
+          return {
+            id: String(chat.id),
+            dir: charId || `chat:${chat.id}`,
+            // Full-resolution image_id (resolved to /api/v1/images/:id on frontend)
+            avatar: ch?.image_id || null,
+            card: ch?.name || chat.name || 'Unknown',
+            updatedMs,
+            old: isOld ? { lastMs: updatedMs, items: Number(chat.message_count) || 0 } : null,
+          };
+        });
+
+        ok({ entries, totalChars: cache.charMap.size });
+        break;
+      }
+
+      case 'swr_get_chat': {
+        const chatId = String(payload.chatId || '');
+        const charName = String(payload.card || 'Character');
+        const fallbackMs = typeof payload.updatedMs === 'number' ? payload.updatedMs : null;
+        const cache = await getSessionCache(userId);
+
+        let rawMessages: any[] = [];
+        try {
+          rawMessages = await spindle.chat.getMessages(chatId, {
+            light: true,
+            includeExtra: true,
+          });
+        } catch {
+          // Fallback for older Lumiverse builds that don't support lean read options
+          rawMessages = await spindle.chat.getMessages(chatId);
+        }
+
+        const mapped = [];
+        for (const msg of Array.isArray(rawMessages) ? rawMessages : []) {
+          const item = mapMessage(
+            msg,
+            charName,
+            cache.charMap,
+            cache.personaById,
+            cache.personaByName,
+            cache.connMap,
+            fallbackMs,
+          );
+          if (item) mapped.push(item);
+        }
+        ok(mapped);
+        break;
+      }
+
+      case 'swr_count_tokens': {
+        const text = String(payload.text || '');
+        const res = await spindle.tokens.countText(text, {
+          modelSource: 'main',
+          ...uOpt,
+        });
+        ok(Number(res?.total_tokens) || 0);
+        break;
+      }
+
+      case 'swr_generate': {
+        const prompt = String(payload.prompt || '');
+        const limit = Number(payload.limit) || 8000;
+
+        // Abort any stale generation for this session
+        activeGenerations.get(genKey)?.abort();
+        const controller = new AbortController();
+        activeGenerations.set(genKey, controller);
+
+        try {
+          const result = await spindle.generate.quiet({
+            messages: [{ role: 'user', content: prompt }],
+            parameters: { max_tokens: limit },
+            signal: controller.signal,
+            ...uOpt,
+          });
+          ok(String(result?.content || ''));
+        } finally {
+          if (activeGenerations.get(genKey) === controller) {
+            activeGenerations.delete(genKey);
+          }
+        }
+        break;
+      }
+
+      case 'swr_abort_generate': {
+        const controller = activeGenerations.get(genKey);
+        if (controller) {
+          controller.abort();
+          activeGenerations.delete(genKey);
+        }
+        ok(true);
+        break;
+      }
+
+      default:
+        break;
+    }
+  } catch (err) {
+    fail(err);
+  }
+});
