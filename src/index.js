@@ -6,7 +6,7 @@ import { baseLines } from './slides.js';
 import { tr, lang, setLang, guessLang, fmt } from './lang.js';
 
 const KEY = 'slayWrapped';
-const VERSION = '0.9.2'; // видно на стартовом экране: так понятно, какая сборка стоит у человека
+const VERSION = '0.9.3'; // видно на стартовом экране: так понятно, какая сборка стоит у человека
 const s = HOST.settings(KEY);
 setFace(HOST.face);
 s.pos ??= null;
@@ -29,7 +29,7 @@ let R = null, joker = { ...NO_JOKER }, cancelled = false, card = null;
 // подсчёт и ответ шутника живут в браузере: после перезагрузки не надо считать заново
 const cacheKey = y => `slayWrapped:${y}`;
 // CACHE_V растёт, когда меняется состав подсчёта: старый кэш тогда не подхватывается
-const CACHE_V = 1;
+const CACHE_V = 2;
 const saveCache = async () => { try { if (R) await HOST.cache.set(cacheKey(R.year), { v: CACHE_V, ver: VERSION, R, joker, at: Date.now() }); } catch (e) { console.warn('[SLAYwrapped] кэш', e); } };
 const loadCache = async y => { try { const c = await HOST.cache.get(cacheKey(y)); return c && (c.v ?? 1) === CACHE_V ? c : null; } catch { return null; } };
 // ответ шутника написан на одном языке: при другом языке итогов он не показывается, но и не теряется
@@ -164,8 +164,7 @@ ${lang() === 'ru' ? '<label>Как к тебе обращаться<select id="s
 // телефон или слабое устройство: меньше чатов в памяти сразу
 const LIGHT = matchMedia('(pointer:coarse)').matches || (navigator.deviceMemory || 8) <= 4;
 
-// портреты и картинки весят мегабайты: для слайдов делаем уменьшенные копии, пока человек смотрит на экран «Готово»
-// 1200px @ 0.92 WebP keeps portraits crisp on high-DPI mobile screens
+// Preload full-resolution images directly without downscaling or WebP recompression
 const small = new Map(), dead = new Set();
 const faceUrls = html => [...new Set([...html.matchAll(/url\('([^']+)'\)/g)].map(m => m[1]))];
 // true, если картинка существует и открылась
@@ -173,20 +172,14 @@ async function warmOne(u) {
     if (small.has(u)) return !dead.has(u);
     small.set(u, u);
     try {
-        const res = await fetch(u);
-        if (!res.ok) throw new Error(res.status);
-        const bmp = await createImageBitmap(await res.blob());
-        const k = Math.min(1, 1200 / bmp.width);
-        if (k < 1) {
-            const cv = document.createElement('canvas');
-            cv.width = Math.round(bmp.width * k); cv.height = Math.round(bmp.height * k);
-            cv.getContext('2d').drawImage(bmp, 0, 0, cv.width, cv.height);
-            const blob = await new Promise(r => cv.toBlob(r, 'image/webp', .92));
-            if (blob) small.set(u, URL.createObjectURL(blob));
-        }
-        bmp.close?.();
+        const im = new Image();
+        im.src = u;
+        await im.decode();
         return true;
-    } catch { dead.add(u); return false; }
+    } catch {
+        dead.add(u);
+        return false;
+    }
 }
 const warmFaces = async html => { for (const u of faceUrls(html)) await warmOne(u); };
 
@@ -285,7 +278,7 @@ ${HOST.lang ? '' : '<label>Язык / Language<select id="swr_rl"><option value=
 <button class="swr-go" id="swr_show">${tr('Смотреть', 'Watch')}</button>
 <button class="swr-alt" id="swr_joke">${ok ? tr('Позвать шутника ещё раз', 'Call the host again') : tr('Позвать шутника', 'Call the host')}</button>
 <button class="swr-alt" id="swr_new">${tr('Посчитать заново', 'Count again')}</button>`);
-    // пока человек читает экран, выбираем картинки для альбома и ужимаем портреты
+    // пока человек читает экран, выбираем картинки для альбома и прогреваем портреты
     const prep = pickPics().then(pickLooks).then(() => warmFaces(story().html)).catch(e => console.warn('[SLAYwrapped] картинки', e));
     const show = root.querySelector('#swr_show');
     show.onclick = async () => {
