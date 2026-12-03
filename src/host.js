@@ -18,13 +18,23 @@ let openCallback = null;
 /**
  * Send an RPC request to src/backend.ts and await its correlated response.
  */
-function rpc(type, payload = {}) {
+function rpc(type, payload = {}, timeoutMs = 60000) {
   if (!spindleCtx) {
     return Promise.reject(new Error('Lumiverse Spindle context is not initialized'));
   }
   const reqId = `swr_${Date.now()}_${++reqSeq}`;
   return new Promise((resolve, reject) => {
-    pending.set(reqId, { resolve, reject });
+    const timer = timeoutMs > 0
+      ? setTimeout(() => {
+          pending.delete(reqId);
+          reject(new Error(`Backend timeout on ${type} — check Lumiverse extension logs`));
+        }, timeoutMs)
+      : null;
+
+    pending.set(reqId, {
+      resolve: (v) => { if (timer) clearTimeout(timer); resolve(v); },
+      reject: (e) => { if (timer) clearTimeout(timer); reject(e); },
+    });
     spindleCtx.sendToBackend({ type, reqId, ...payload });
   });
 }
@@ -58,7 +68,7 @@ export async function bindLumiverseContext(ctx) {
   });
 
   try {
-    const init = await rpc('swr_init');
+    const init = await rpc('swr_init', {}, 20000);
     if (init?.settings && typeof init.settings === 'object') {
       Object.assign(cachedSettings, init.settings);
     }
@@ -100,7 +110,7 @@ export const HOST = {
   save: () => {
     clearTimeout(saveTimer);
     saveTimer = setTimeout(() => {
-      rpc('swr_save_settings', { settings: cachedSettings }).catch((e) =>
+      rpc('swr_save_settings', { settings: cachedSettings }, 15000).catch((e) =>
         console.warn('[SLAYwrapped] Failed to save settings:', e),
       );
     }, 350);
@@ -108,18 +118,18 @@ export const HOST = {
 
   // Cache persisted per user via spindle.userStorage
   cache: {
-    get: (k) => rpc('swr_cache_get', { key: k }).catch(() => null),
-    set: (k, v) => rpc('swr_cache_set', { key: k, value: v }).catch(() => {}),
-    del: (k) => rpc('swr_cache_del', { key: k }).catch(() => {}),
+    get: (k) => rpc('swr_cache_get', { key: k }, 15000).catch(() => null),
+    set: (k, v) => rpc('swr_cache_set', { key: k, value: v }, 20000).catch(() => {}),
+    del: (k) => rpc('swr_cache_del', { key: k }, 15000).catch(() => {}),
   },
 
-  // Exact full-resolution Lumiverse image URLs
+  // Full-resolution Lumiverse image URLs (/api/v1/images/:id)
   face: resolveImageUrl,
   personaFace: resolveImageUrl,
 
   // List & fetch chats through the operator-scoped backend
   source: async (year, onList) => {
-    const res = await rpc('swr_list_chats', { year });
+    const res = await rpc('swr_list_chats', { year }, 45000);
     const entries = Array.isArray(res?.entries) ? res.entries : [];
     const total = Math.max(1, Number(res?.totalChars) || entries.length);
     onList?.(total, total);
@@ -131,21 +141,21 @@ export const HOST = {
       card: f.card,
       old: f.old ? { last: new Date(f.old.lastMs), items: f.old.items } : null,
       get: async () => ({
-        json: () => rpc('swr_get_chat', { chatId: f.id, card: f.card, updatedMs: f.updatedMs, year }),
+        json: () => rpc('swr_get_chat', { chatId: f.id, card: f.card, updatedMs: f.updatedMs, year }, 120000),
       }),
     }));
   },
 
   // Token counting via Lumiverse's native tokenizer
-  tokens: (text) => rpc('swr_count_tokens', { text }),
+  tokens: (text) => rpc('swr_count_tokens', { text }, 30000),
 
   // Character cards for the Helper Bot selector
   cards: () => cachedCards.map((c) => ({ key: c.key, name: c.name })),
 
-  // Host (Joker) generation via Lumiverse's active connection profile
-  generate: (prompt, limit) => rpc('swr_generate', { prompt, limit }),
+  // Host (Joker) generation via Lumiverse's active connection profile (no short timeout for thinking models)
+  generate: (prompt, limit) => rpc('swr_generate', { prompt, limit }, 0),
   stop: () => {
-    rpc('swr_abort_generate').catch(() => {});
+    rpc('swr_abort_generate', {}, 10000).catch(() => {});
   },
   amountGen: () => 0,
 
