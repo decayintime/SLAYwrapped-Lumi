@@ -247,29 +247,6 @@ async function loadConnections(userId?: string): Promise<Map<string, ConnectionI
 }
 
 /**
- * Resolve full-resolution ImageDTO.url for a set of image IDs via spindle.images.get.
- */
-async function resolveFullImageUrls(
-  imageIds: Iterable<string>,
-  userId?: string,
-): Promise<Map<string, string>> {
-  const map = new Map<string, string>();
-  const unique = [...new Set([...imageIds].filter(Boolean))];
-  if (!unique.length || typeof spindle.images?.get !== 'function') return map;
-
-  const opts = { specificity: 'full', ...(userId ? { userId } : {}) };
-  await pool(unique, 12, async (id) => {
-    try {
-      const dto = await spindle.images.get(id, opts);
-      if (dto?.url) map.set(id, String(dto.url));
-    } catch {
-      // Fallback to /api/v1/images/:id on frontend
-    }
-  });
-  return map;
-}
-
-/**
  * Convert a Lumiverse ChatMessage into the SillyTavern-compatible shape expected by count.js.
  */
 function mapMessage(
@@ -278,7 +255,6 @@ function mapMessage(
   charMap: Map<string, CharacterInfo>,
   personaById: Map<string, PersonaInfo>,
   personaByName: Map<string, PersonaInfo>,
-  imageUrls: Map<string, string>,
   connMap: Map<string, ConnectionInfo>,
   fallbackMs: number | null,
 ) {
@@ -314,17 +290,14 @@ function mapMessage(
       null;
     if (!name && persona?.name) name = persona.name;
     if (persona?.image_id) {
-      const fullUrl = imageUrls.get(persona.image_id) || persona.image_id;
-      forceAvatar = `User Avatars/${fullUrl}`;
+      forceAvatar = `User Avatars/${persona.image_id}`;
     }
   } else {
     const msgCharId = extra.character_id ?? extra.characterId ?? msg.character_id;
     const msgChar = msgCharId ? charMap.get(String(msgCharId)) : null;
     if (msgChar) {
       if (!name) name = msgChar.name;
-      if (msgChar.image_id) {
-        originalAvatar = imageUrls.get(msgChar.image_id) || msgChar.image_id;
-      }
+      if (msgChar.image_id) originalAvatar = msgChar.image_id;
     } else if (!name) {
       name = charName;
     }
@@ -368,7 +341,6 @@ interface CountSessionCache {
   charMap: Map<string, CharacterInfo>;
   personaById: Map<string, PersonaInfo>;
   personaByName: Map<string, PersonaInfo>;
-  imageUrls: Map<string, string>;
   connMap: Map<string, ConnectionInfo>;
   expiresAt: number;
 }
@@ -387,27 +359,19 @@ async function getSessionCache(userId?: string): Promise<CountSessionCache> {
   ]);
 
   const charMap = new Map<string, CharacterInfo>();
-  const allImageIds: string[] = [];
-  for (const c of chars) {
-    charMap.set(String(c.id), c);
-    if (c.image_id) allImageIds.push(c.image_id);
-  }
+  for (const c of chars) charMap.set(String(c.id), c);
 
   const personaById = new Map<string, PersonaInfo>();
   const personaByName = new Map<string, PersonaInfo>();
   for (const p of personas) {
     personaById.set(String(p.id), p);
     if (p.name) personaByName.set(p.name.trim().toLowerCase(), p);
-    if (p.image_id) allImageIds.push(p.image_id);
   }
-
-  const imageUrls = await resolveFullImageUrls(allImageIds, userId);
 
   const cache: CountSessionCache = {
     charMap,
     personaById,
     personaByName,
-    imageUrls,
     connMap,
     expiresAt: Date.now() + 5 * 60 * 1000,
   };
@@ -483,12 +447,11 @@ spindle.onFrontendMessage(async (payload: any, userId?: string, frontendSessionI
           const ch = cache.charMap.get(charId);
           const updatedMs = toMs(chat.updated_at) ?? toMs(chat.created_at);
           const isOld = updatedMs !== null && new Date(updatedMs).getFullYear() < year;
-          const avatarUrl = ch?.image_id ? (cache.imageUrls.get(ch.image_id) || ch.image_id) : null;
 
           return {
             id: String(chat.id),
             dir: charId || `chat:${chat.id}`,
-            avatar: avatarUrl,
+            avatar: ch?.image_id || null,
             card: ch?.name || chat.name || 'Unknown',
             updatedMs,
             old: isOld ? { lastMs: updatedMs, items: Number(chat.message_count) || 0 } : null,
@@ -524,15 +487,13 @@ spindle.onFrontendMessage(async (payload: any, userId?: string, frontendSessionI
             cache.charMap,
             cache.personaById,
             cache.personaByName,
-            cache.imageUrls,
             cache.connMap,
             fallbackMs,
           );
           if (item) mapped.push(item);
         }
 
-        // For native Lumiverse assistant replies in the target year that didn't have
-        // model info in message.extra, look up their Saved Prompt Breakdowns.
+        // Look up Saved Prompt Breakdowns for native Lumiverse assistant replies in the target year
         const needBreakdown = mapped.filter(
           (m) =>
             !m.is_user &&
@@ -542,7 +503,7 @@ spindle.onFrontendMessage(async (payload: any, userId?: string, frontendSessionI
         );
 
         if (needBreakdown.length) {
-          await pool(needBreakdown, 12, async (m) => {
+          await pool(needBreakdown, 10, async (m) => {
             const label = await resolveModelFromBreakdown(m._id, cache.connMap, userId);
             if (label) {
               m.extra = { ...(m.extra || {}), model: label };
@@ -550,7 +511,6 @@ spindle.onFrontendMessage(async (payload: any, userId?: string, frontendSessionI
           });
         }
 
-        // Strip temporary _id before sending to frontend
         for (const m of mapped) delete m._id;
 
         ok(mapped);
